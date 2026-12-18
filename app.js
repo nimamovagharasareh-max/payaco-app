@@ -143,7 +143,7 @@
   const FAULT_STATUS = { reported: ["ثبت‌شده", "warn"], assigned: ["ارجاع‌شده", "info"], in_progress: ["در حال تعمیر", "info"], repaired: ["رفع‌شده", "ok"], closed: ["بسته", ""], cancelled: ["لغو", ""] };
   const PRIORITY = { emergency: ["اضطراری", "danger"], high: ["بالا", "warn"], normal: ["عادی", ""], low: ["کم", ""] };
   const SERVICE_STATUS = { scheduled: ["برنامه‌ریزی", ""], completed: ["انجام‌شده", "info"], pending_confirmation: ["منتظر تأیید", "warn"], confirmed: ["تأییدشده", "ok"], rejected: ["ردشده", "danger"], missed: ["انجام‌نشده", "danger"], cancelled: ["لغو", ""] };
-  const INVOICE_STATUS = { draft: ["پیش‌نویس", ""], issued: ["پرداخت‌نشده", "warn"], partially_paid: ["پرداخت ناقص", "info"], paid: ["پرداخت‌شده", "ok"], cancelled: ["ابطال‌شده", ""] };
+  const INVOICE_STATUS = { draft: ["پیش‌نویس", ""], issued: ["صادر‌شده", "info"], partially_paid: ["صادر‌شده", "info"], paid: ["صادر‌شده", "info"], cancelled: ["ابطال‌شده", ""] };
   const DOC_TYPE = { statement: "صورتحساب سرویس", repair_invoice: "فاکتور تعمیر", insurance_invoice: "فاکتور بیمه", proforma: "پیش‌فاکتور", final_invoice: "فاکتور نهایی",
     opening_balance: "سند افتتاحیه (داخلی)", balance_transfer: "انتقال مانده (داخلی)" };
   const INTERNAL_DOC = ["opening_balance", "balance_transfer"];
@@ -251,6 +251,7 @@
     recordMissed: () => ["CEO", "REPAIR_MANAGER"].includes(role()),
     recordPayment: () => ["CEO", "EMPLOYEE"].includes(role()),
     cancelInvoice: () => role() === "CEO",
+    approvePayment: () => role() === "CEO",
     reportFault: () => isStaff() || isExternal(),
     manageFaults: () => isStaff(),
     manageUsers: () => role() === "CEO",
@@ -411,7 +412,7 @@
   }
   async function viewDashboard() {
     if (role() === "CEO" && dashArea === "sales") return viewSalesDashboard();
-    const [d, chqDue] = await Promise.all([rpc("get_dashboard"), role() === "CEO" ? dueCheques(0) : []]);
+    const [d, chqDue, pendPays] = await Promise.all([rpc("get_dashboard"), role() === "CEO" ? dueCheques(0) : [], can.recordPayment() ? api("payments?status=eq.pending&select=id").catch(() => []) : []]);
     const urgent = await api("faults?select=id,fault_number,fault_description,priority,status,reported_at,subscription_code,needs_text,buildings(name)&status=in.(reported,assigned,in_progress)&order=priority.asc,reported_at.desc&limit=5");
     const stats = [];
     // every tile opens the page behind its number (D-66)
@@ -421,7 +422,7 @@
     stats.push(st("siren", "خرابی اضطراری باز", d.emergency_faults, d.emergency_faults ? "danger" : "calm", go("#/faults", "emergency")));
     stats.push(st("alert", "خرابی‌های باز", d.open_faults, "tone-info", go("#/faults", "open")));
     stats.push(st("clock", "سرویس منتظر تأیید", d.pending_services, d.pending_services ? "warn" : "calm", go("#/services", "", "pending")));
-    stats.push(st("receipt", "اسناد پرداخت‌نشده", d.open_invoices, "tone-brand", go(can.recordPayment() ? "#/debts?docs" : "#/contracts")));
+    if (can.recordPayment()) stats.push(st("receipt", "دریافت منتظر تأیید", pendPays.length, pendPays.length ? "warn" : "calm", go("#/claims")));
     if (isStaff()) {
       stats.push(st("building", "قرارداد فعال", d.active_contracts, "tone-brand", go("#/contracts")));
       stats.push(st("calendar", "پایان قرارداد تا ۳۰ روز", d.expiring_contracts, d.expiring_contracts ? "warn" : "calm", go(can.changeContract() ? "#/renewals" : "#/contracts")));
@@ -509,7 +510,7 @@
       r === "CEO" ? q(api(`contract_change_requests?status=eq.pending&select=id,kind,requested_at,contract_id,contracts!contract_change_requests_contract_id_fkey(contract_code,buildings(name))&order=id.desc`)) : none,
       r === "CEO" ? q(api("contracts?status=eq.draft&select=id,contract_code,created_at,buildings(name)&order=id.desc")) : none,
       r === "CEO" ? q(api(`invoices?status=eq.draft&document_type=eq.opening_balance&select=id,total_rial,contract_id,${bld}&order=id`)) : none,
-      can.recordPayment() ? q(api("payment_claims?status=eq.pending&select=id")) : none,
+      can.recordPayment() ? q(Promise.all([api("payment_claims?status=eq.pending&select=id"), api("payments?status=eq.pending&select=id").catch(() => [])]).then(([a, b]) => a.concat(b))) : none,
       ["CEO", "REPAIR_MANAGER"].includes(r) ? q(rpc("pending_building_locations")) : none,
       r === "CEO" ? q(api(`proformas?status=eq.issued&valid_until=gt.${encodeURIComponent(now)}&select=id,document_number,total_rial,issued_at,subject,${bld}&order=id.desc`)) : none,
       canDocs() ? q(api(`proformas?status=eq.approved&invoice_id=is.null&select=id,document_number,total_rial,decided_at,subject,${bld}&order=id.desc`)) : none,
@@ -525,7 +526,7 @@
       { key: "changes", label: "درخواست تغییر قرارداد", n: chg.length, html: chg.map((x) => item("#/requests", `${KIND[x.kind] || x.kind} · ${bn(x)}`, `قرارداد ${cc(x)} · ${jtime(x.requested_at)}`)) },
       { key: "drafts", label: "قرارداد جدید منتظر تأیید", n: drafts.length, html: drafts.map((x) => item(`#/contract/${x.id}`, bn(x), `قرارداد ${cc(x)} · ثبت ${jtime(x.created_at)}`)) },
       { key: "opening", label: "مانده‌ی افتتاحیه‌ی پیش‌نویس", n: opening.length, html: opening.map((x) => item(`#/contract/${x.contract_id}`, bn(x), `قرارداد ${cc(x)} · ${num(tom(x.total_rial))} تومان`)) },
-      { key: "claims", label: "اعلام پرداخت مشترک‌ها", n: claims.length, html: claims.length ? [item("#/claims", `${fa(claims.length)} اعلام پرداخت`, "پس از بررسی حساب بانکی تأیید یا رد کنید")] : [] },
+      { key: "claims", label: "دریافت‌ها و اعلام پرداخت", n: claims.length, html: claims.length ? [item("#/claims", `${fa(claims.length)} مورد منتظر تأیید مدیرعامل`, r === "CEO" ? "پس از بررسی حساب بانکی تأیید یا رد کنید" : "تا تأیید مدیرعامل در صورتحساب نمی‌نشیند")] : [] },
       { key: "locations", label: "موقعیت ساختمان ارسالی", n: locs.length, html: locs.length ? [item("#/locations", `${fa(locs.length)} موقعیت ساختمان`, "برای مسیریابی سرویس‌کارها تأیید کنید")] : [] },
       { key: "proformas", label: "پیش‌فاکتور منتظر تأیید", n: pfWait.length, html: pfWait.map((x) => item(`#/proforma/${x.id}`, bn(x), `پیش‌فاکتور <bdi dir="ltr">${esc(fa(x.document_number || ""))}</bdi> · ${num(tom(x.total_rial))} تومان${x.subject ? " · " + esc(x.subject) : ""}`)) },
       { key: "toinvoice", label: "پیش‌فاکتور تأییدشده که هنوز فاکتور نشده", n: pfInv.length, html: pfInv.map((x) => item(`#/proforma/${x.id}`, bn(x), `پیش‌فاکتور <bdi dir="ltr">${esc(fa(x.document_number || ""))}</bdi> · ${num(tom(x.total_rial))} تومان`)) },
@@ -710,14 +711,28 @@
     // drafts (opening balances waiting for approval) are shown to the CEO only
     const invoices = allInvoices.filter((i) => i.status !== "draft" || role() === "CEO");
     const opening = allInvoices.find((i) => i.document_type === "opening_balance" && i.status !== "cancelled");
-    const [ledger, prevL] = await Promise.all([api(`ledger?contract_id=eq.${id}&select=id,transaction_date,description,debit_rial,credit_rial&order=transaction_date.asc,id.asc`),
-      c.previous_contract_id ? api(`contracts?id=eq.${c.previous_contract_id}&select=id,contract_code`) : Promise.resolve([])]);
+    const [ledger, prevL, payRows] = await Promise.all([api(`ledger?contract_id=eq.${id}&select=id,transaction_date,description,debit_rial,credit_rial,payment_id,reference_type&order=transaction_date.asc,id.asc`),
+      c.previous_contract_id ? api(`contracts?id=eq.${c.previous_contract_id}&select=id,contract_code`) : Promise.resolve([]),
+      isStaff() ? api(`payments?contract_id=eq.${id}&select=id,status,payment_method,amount_rial,payment_date,tracking_number,description&order=id.desc`).catch(() => []) : Promise.resolve([])]);
     const prev = prevL[0] || null;
     let run = 0;
     const rows = ledger.map((l) => { run += Number(l.debit_rial) - Number(l.credit_rial); return { ...l, run }; }).reverse();
-    const open = invoices.filter((i) => ["issued", "partially_paid"].includes(i.status));
+    const open = invoices.filter((i) => !["cancelled", "draft"].includes(i.status));
+    // M50: receipts belong to the contract; an employee's receipt waits for the CEO and is not in the statement until approved
+    const pays = new Map(payRows.map((p) => [p.id, p]));
+    const pendingPays = payRows.filter((p) => p.status === "pending");
+    const rowTag = (r) => {
+      const p = r.reference_type === "payment" && r.payment_id ? pays.get(r.payment_id) : null;
+      if (!p) return "";
+      if (p.status === "void") return `<span class="badge">ابطال‌شده</span>`;
+      return can.approvePayment() && !["opening_credit", "balance_transfer"].includes(p.payment_method)
+        ? `<div><button class="btn secondary small danger-text" data-act="pay-void" data-id="${p.id}">ابطال دریافت</button></div>` : "";
+    };
+    const pendHtml = pendingPays.length ? `<div class="section-title"><h2>دریافت‌های منتظر تأیید مدیرعامل</h2><span class="small muted">${fa(pendingPays.length)} مورد</span></div>` + pendingPays.map((p) => `<div class="card" style="border-color:var(--warn)"><div class="item-head"><div><div class="item-title">${money(p.amount_rial)}</div>
+        <div class="small muted">${jdate(p.payment_date)} · ${esc(METHOD[p.payment_method] || "")}${p.tracking_number ? ` · پیگیری <bdi dir="ltr">${esc(fa(p.tracking_number))}</bdi>` : ""}</div>${p.description ? `<div class="small">${txt(p.description)}</div>` : ""}</div><span class="badge warn">منتظر تأیید</span></div>
+        ${can.approvePayment() ? `<div class="actions"><button class="btn ok small" data-act="pay-approve" data-id="${p.id}">تأیید و ثبت در حساب</button><button class="btn secondary small" data-act="pay-reject" data-id="${p.id}">رد</button></div>` : `<div class="small muted">تا تأیید مدیرعامل در صورتحساب نمی‌نشیند.</div>`}</div>`).join("") : "";
     const actions = [];
-    if (can.recordPayment() && invoices.some((i) => !["cancelled", "draft"].includes(i.status) && Number(i.total_rial) > 0)) actions.push(`<button class="btn ok" data-act="pay" data-id="${id}">ثبت دریافت وجه</button>`);
+    if (can.recordPayment()) actions.push(`<button class="btn ok" data-act="pay" data-id="${id}">ثبت دریافت وجه</button>`);
     if (role() === "CEO" && (!opening || opening.status === "draft")) actions.push(`<button class="btn secondary" data-act="opening" data-id="${id}">${opening ? "مانده افتتاحیه (پیش‌نویس)" : "+ مانده افتتاحیه"}</button>`);
     actions.push(`<button class="btn secondary" data-act="contract-report" data-id="${id}">گزارش عملکرد</button>`);
     if (isStaff() || isExternal()) actions.push(`<button class="btn secondary" data-act="period-statement" data-id="${id}">صورت‌حساب بازه‌ای</button>`);
@@ -771,7 +786,7 @@
 
       ${isStaff() ? `<div class="section-title"><h2>سابقه‌ی خرابی‌ها</h2><span class="small muted">${fa(faultsHist.length)} مورد${faultsHist.length === 30 ? " (۳۰ مورد آخر)" : ""}</span></div>
         ${faultsHist.length ? faultsHist.map(faultCard).join("") : `<div class="card empty">خرابی‌ای برای این قرارداد ثبت نشده</div>`}` : ""}
-      <div class="section-title"><h2>اسناد</h2><span class="small muted">${fa(open.length)} باز</span></div>
+      <div class="section-title"><h2>اسناد</h2><span class="small muted">${fa(open.length)} فعال</span></div>
       ${invoices.length ? invoices.map((i) => `<div class="card"><div class="item-head"><div><div class="item-title">${i.document_number ? `<bdi dir="ltr">${esc(fa(i.document_number))}</bdi>` : `<span class="muted">بدون شماره</span>`}</div>
         <div class="small muted">${DOC_TYPE[i.document_type] || i.document_type} · ${jdate(i.issue_date)}</div></div>
         <div style="text-align:left">${docAmount(i)}${INTERNAL_DOC.includes(i.document_type) && i.status !== "draft" && i.status !== "cancelled" ? `<span class="badge info">ثبت‌شده</span>` : badge(INVOICE_STATUS, i.status)}</div></div>
@@ -784,8 +799,8 @@
           return view || cancel ? `<div class="actions">${view}${cancel}</div>` : ""; })()}
         </div>`).join("") : `<div class="card empty">سندی صادر نشده</div>`}
 
-      <div class="section-title"><h2>گردش حساب</h2></div>
-      <div class="card">${rows.length ? `<table class="list"><tbody>${rows.map((r) => `<tr><td><div>${txt(r.description)}</div><div class="small muted">${jdate(r.transaction_date)}</div></td>
+      ${pendHtml}<div class="section-title"><h2>گردش حساب</h2></div>
+      <div class="card">${rows.length ? `<table class="list"><tbody>${rows.map((r) => `<tr><td><div>${txt(r.description)}</div><div class="small muted">${jdate(r.transaction_date)}</div>${rowTag(r)}</td>
         <td style="text-align:left;white-space:nowrap">${r.debit_rial > 0 ? `<span class="debt">بدهکار ${num(Math.round(r.debit_rial / 10))}</span>` : `<span class="credit">بستانکار ${num(Math.round(r.credit_rial / 10))}</span>`}
         <div class="small muted">مانده ${num(Math.round(r.run / 10))}</div></td></tr>`).join("")}</tbody></table><div class="hint">مبالغ به تومان</div>` : `<div class="empty">گردشی ثبت نشده</div>`}</div>`);
   }
@@ -816,7 +831,7 @@
         <div class="small muted">تعریف، تخصص، فعال/غیرفعال${role() === "CEO" ? "، ساخت حساب ورود" : ""}</div></div><span>←</span></div></div>` : ""}
       ${isStaff() ? `<div class="card tap" data-act="go" data-href="#/docs"><div class="item-head"><div><div class="item-title">اسناد</div>
         <div class="small muted">پیش‌فاکتورها، فاکتورها و صورتحساب‌ها — مشاهده، چاپ و ارسال</div></div><span>←</span></div></div>` : ""}
-      ${can.recordPayment() ? `<div class="card tap" data-act="go" data-href="#/debts"><div class="item-head"><div><div class="item-title">بدهکاران و اسناد پرداخت‌نشده</div>
+      ${can.recordPayment() ? `<div class="card tap" data-act="go" data-href="#/debts"><div class="item-head"><div><div class="item-title">بدهکاران</div>
         <div class="small muted">پیگیری وصول مطالبات</div></div><span>←</span></div></div>` : ""}
       ${can.changeContract() ? `<div class="card tap" data-act="go" data-href="#/renewals"><div class="item-head"><div><div class="item-title">تمدید قراردادها</div>
         <div class="small muted">قراردادهای رو به پایان این ماه و ماه بعد</div></div><span>←</span></div></div>` : ""}
@@ -1292,10 +1307,9 @@
   }
 
   async function sheetPayment(contractId, preInvoiceId, preRial) {
-    const invoices = await api(`invoices?contract_id=eq.${contractId}&status=not.in.(cancelled,draft)&total_rial=gt.0&select=id,document_number,document_type,total_rial,status,issue_date&order=issue_date.desc,id.desc`);
+    const ceo = role() === "CEO";
     sheet(`<h3>ثبت دریافت وجه</h3>
-      <label>بابت سند</label><select data-field="inv">${invoices.map((i) => `<option value="${i.id}" ${i.id === preInvoiceId ? "selected" : ""}>${esc(fa(i.document_number || "بدون شماره"))} · ${DOC_TYPE[i.document_type] || ""} · ${(INVOICE_STATUS[i.status] || [i.status])[0]}</option>`).join("")}</select>
-      <div class="hint">دریافتِ فاکتور تعمیر فقط همان فاکتور را تسویه می‌کند؛ دریافتِ صورتحساب سرویس از قدیمی‌ترین بدهی سرویس کم می‌شود. اضافه پرداخت بستانکار می‌ماند.</div>
+      <div class="hint">${ceo ? "دریافت مستقیم در صورتحساب قرارداد ثبت می‌شود." : "پس از تأیید مدیرعامل در صورتحساب قرارداد می‌نشیند."} دریافت فقط یک بستانکاری روی حساب قرارداد است و به نوع سند ربطی ندارد؛ اضافه پرداخت بستانکار می‌ماند.</div>
       ${amountFieldHtml("amt", "مبلغ دریافتی")}
       <label>تاریخ دریافت</label>${datePickerHtml("pdate")}
       <label>روش پرداخت</label><select data-field="method">${Object.entries(METHOD).map(([k, v]) => `<option value="${k}">${v}</option>`).join("")}</select>
@@ -1309,10 +1323,10 @@
         const a = readAmount(el, "amt");
         if (!a.value) throw new Error("مبلغ را وارد کنید");
         if (!confirm(`ثبت دریافت ${num(a.rial)} ریال (${num(Math.round(a.rial / 10))} تومان)؟ این ثبت قابل ویرایش نیست.`)) return;
-        await rpc("record_payment", { p_invoice_id: Number(el.querySelector('[data-field="inv"]').value), p_amount: a.value, p_unit: a.unit,
+        await rpc("record_payment", { p_contract_id: contractId, p_amount: a.value, p_unit: a.unit,
           p_payment_date: readDate(el, "pdate"), p_method: el.querySelector('[data-field="method"]').value,
           p_tracking_number: toEn(el.querySelector('[data-field="track"]').value.trim()) || null, p_description: el.querySelector('[data-field="desc"]').value.trim() || null });
-        close(); toast("دریافت ثبت شد"); route();
+        close(); toast(ceo ? "دریافت ثبت شد" : "دریافت ثبت شد و منتظر تأیید مدیرعامل است"); route();
       }));
     });
   }
@@ -1481,24 +1495,18 @@
   }
   let debtTab = "debtors";
   async function viewDebts() {
-    const tabs = `<div class="chips"><button data-act="debt-tab" data-k="debtors" class="${debtTab !== "docs" ? "on" : ""}">بدهکاران</button><button data-act="debt-tab" data-k="docs" class="${debtTab === "docs" ? "on" : ""}">اسناد پرداخت‌نشده</button></div>`;
+    const tabs = "";
     let body;
-    if (debtTab === "docs") {
-      const docs = await api("invoices?status=in.(issued,partially_paid)&document_type=neq.opening_balance&select=id,document_type,document_number,issue_date,total_rial,status,contract_id,contracts(contract_code,buildings(name))&order=issue_date.asc,id.asc");
-      body = docs.length ? docs.map((i) => { const c = i.contracts || {}; return `<div class="card"><div class="item-head"><div class="tap spacer" data-act="open-contract" data-id="${i.contract_id}"><div class="item-title">${esc(c.buildings ? c.buildings.name : "")}</div>
-        <div class="small muted">قرارداد ${esc(fa(c.contract_code || ""))} · ${DOC_TYPE[i.document_type] || i.document_type} <bdi dir="ltr">${esc(fa(i.document_number || ""))}</bdi> · ${jdate(i.issue_date)}</div></div>
-        <div style="text-align:left">${money(i.total_rial)}${badge(INVOICE_STATUS, i.status)}</div></div>
-        <div class="actions"><a class="btn secondary small" href="#/doc/${i.id}">مشاهده و ارسال</a></div></div>`; }).join("") : `<div class="card empty">سند پرداخت‌نشده‌ای نیست</div>`;
-    } else {
+    {
       const rows = (await rpc("report_debtors", { p_date: todayTehran() })).filter((r) => Number(r.balance_rial) > 0).sort((a, b) => b.balance_rial - a.balance_rial);
       const total = rows.reduce((a, r) => a + Number(r.balance_rial), 0);
       body = `<div class="stats"><div class="stat wide money-stat"><div class="label">جمع بدهی ${fa(rows.length)} مشترک</div><div class="value">${money(total)}</div></div></div>` +
         (rows.length ? rows.map((r) => `<div class="card"><div class="item-head"><div class="tap spacer" data-act="open-contract" data-id="${r.contract_id}"><div class="item-title">${esc(r.building_name || "")}</div>
-        <div class="small muted">قرارداد ${esc(fa(r.contract_code))} · ${esc(r.manager_name || r.customer_name || "")}${r.open_docs ? ` · ${fa(r.open_docs)} سند باز از ${jdate(r.oldest_open_date)}` : ""}</div></div>
+        <div class="small muted">قرارداد ${esc(fa(r.contract_code))} · ${esc(r.manager_name || r.customer_name || "")}</div></div>
         <div style="text-align:left">${money(r.balance_rial, { cls: "debt" })}</div></div>
         ${r.manager_mobile ? `<div class="actions"><a class="btn secondary small" href="tel:${esc(r.manager_mobile)}">تماس <bdi dir="ltr">${esc(fa(r.manager_mobile))}</bdi></a></div>` : ""}</div>`).join("") : `<div class="card empty">بدهکاری نیست</div>`);
     }
-    return shell("بدهکاران و اسناد پرداخت‌نشده", "more", `<a href="#/more" data-act="back" class="small">→ بازگشت</a><div style="height:8px"></div>${tabs}${body}`);
+    return shell("بدهکاران", "more", `<a href="#/more" data-act="back" class="small">→ بازگشت</a><div style="height:8px"></div>${body}`);
   }
   async function sheetTerminate(id) {
     const [c] = await api(`v_contract_overview?id=eq.${id}&select=id,contract_code,building_name,start_date,end_date`);
@@ -2406,7 +2414,7 @@
     const c = d.company || {};
     const items = d.items || [];
     const paid = (d.payments || []).reduce((a, p) => a + Number(p.amount), 0);
-    const bal = Number(d.account_balance || 0), st = d.type === "statement" || d.type === "opening_balance"; // opening balance link (debt reminder) asks for the whole account
+    const bal = Number(d.account_balance || 0), st = true; // M50: every document asks for the whole account balance (single statement); opening balance link (debt reminder) asks for the whole account
     const invRem = d.status === "cancelled" ? 0 : Math.max(Number(d.remaining ?? (Number(d.total) - paid)), 0), other = bal - invRem;
     const payable = st ? Math.max(bal, 0) : invRem; // D-93
     const copyBtn = (val, label) => `<button type="button" class="doc-copy no-print" data-act="copy" data-val="${esc(val)}" aria-label="کپی ${esc(label)}">کپی</button>`;
@@ -2438,16 +2446,15 @@
         ${Number(d.discount) ? `<tr><td colspan="2">جمع</td><td class="n">${rial(d.subtotal)}</td></tr><tr><td colspan="2">تخفیف</td><td class="n">−${rial(d.discount)}</td></tr>` : ""}
         <tr class="strong"><td colspan="2">مبلغ این ${d.type === "statement" ? "صورتحساب" : "سند"}</td><td class="n">${rial(d.total)}</td></tr>
         ${st && d.previous_balance !== null && d.previous_balance !== undefined && Number(d.previous_balance) !== 0 ? `<tr><td colspan="2">مانده‌ی حساب پیش از این سند ${Number(d.previous_balance) < 0 ? "(بستانکار)" : ""}</td><td class="n">${rial(Math.abs(d.previous_balance))}</td></tr>` : ""}
-        ${paid ? `<tr><td colspan="2">پرداخت‌شده بابت این سند</td><td class="n">−${rial(paid)}</td></tr>` : ""}
         ${st ? `<tr class="doc-payable"><td colspan="2">${bal < 0 ? "مانده‌ی بستانکاری شما" : "مبلغ قابل پرداخت (مانده‌ی فعلی حساب)"}</td><td class="n">${rial(Math.abs(bal))}</td></tr>`
           : `<tr class="doc-payable"><td colspan="2">مبلغ قابل پرداخت این فاکتور</td><td class="n">${rial(invRem)}</td></tr>`}
       </tfoot></table>
       <div class="doc-words">${payable ? `مبلغ قابل پرداخت به حروف: <b>${numWords(payable)} ریال</b> (معادل ${num(Math.round(payable / 10))} تومان)` : !st ? "این فاکتور تسویه است. سپاسگزاریم." : bal < 0 ? "حساب شما بستانکار است و از صورتحساب‌های بعدی کسر می‌شود." : "حساب شما تسویه است. سپاسگزاریم."}</div>
       ${!st && other ? `<div class="doc-notes">${other > 0 ? `مانده‌ی دیگر حساب شما (جدا از این فاکتور و قابل پرداخت جداگانه): <b>${rial(other)} ریال</b>` : `بستانکاری دیگر حساب شما: <b>${rial(-other)} ریال</b>`} · مانده‌ی کل حساب: ${rial(Math.abs(bal))} ریال${bal < 0 ? " بستانکار" : ""}</div>` : ""}
       ${d.notes ? `<div class="doc-notes">${txt(d.notes)}</div>` : ""}
-      ${(d.payments || []).length ? `<div class="doc-pay-title">پرداخت‌های ثبت‌شده بابت این سند</div><table class="doc-items doc-pay"><thead><tr><th style="width:2.2em">ردیف</th><th>تاریخ و روش</th><th>پیگیری</th><th style="width:9.5em">مبلغ (ریال)</th></tr></thead><tbody>
-        ${(d.payments || []).map((p, k) => `<tr><td class="c">${fa(k + 1)}</td><td>${jdate(p.date)} · ${esc(METHOD[p.method] || "")}</td><td><bdi dir="ltr">${esc(fa(p.tracking || "—"))}</bdi></td><td class="n">${rial(p.amount)}</td></tr>`).join("")}
-        </tbody>${(d.payments || []).length > 1 ? `<tfoot><tr class="strong"><td colspan="3">جمع پرداخت‌ها</td><td class="n">${rial(paid)}</td></tr></tfoot>` : ""}</table>` : ""}
+      ${(d.payments || []).length ? `<div class="doc-pay-title">آخرین پرداخت‌های ثبت‌شده در حساب</div><table class="doc-items doc-pay"><thead><tr><th style="width:2.2em">ردیف</th><th>تاریخ و روش</th><th>پیگیری</th><th style="width:9.5em">مبلغ (ریال)</th></tr></thead><tbody>
+        ${(d.payments || []).slice(-10).map((p, k) => `<tr><td class="c">${fa(k + 1)}</td><td>${jdate(p.date)} · ${esc(METHOD[p.method] || "")}</td><td><bdi dir="ltr">${esc(fa(p.tracking || "—"))}</bdi></td><td class="n">${rial(p.amount)}</td></tr>`).join("")}
+        </tbody></table>` : ""}
       ${(c.card_no || c.sheba || c.account_no) ? `<section class="doc-bank"><div class="doc-bank-title">اطلاعات واریز${c.bank ? " — " + esc(c.bank) : ""}${c.account_holder ? " — به نام " + esc(c.account_holder) : ""}</div>
         ${bankRow("شماره کارت", c.card_no, groupCard(c.card_no))}
         ${bankRow("شماره حساب", c.account_no, esc(toEn(c.account_no)))}
@@ -2571,17 +2578,23 @@
   async function viewClaims() {
     const pend = await api("payment_claims?status=eq.pending&select=*,invoices(id,document_number,contract_id,buildings(name))&order=created_at.asc");
     const done = await api("payment_claims?status=neq.pending&select=*,invoices(id,document_number,contract_id,buildings(name))&order=decided_at.desc&limit=10");
+    const pendPay = await api("payments?status=eq.pending&select=id,amount_rial,payment_date,payment_method,tracking_number,description,created_at,contracts(id,contract_code,buildings(name))&order=created_at.asc").catch(() => []);
+    const payCard = (p) => `<div class="card"><div class="item-head"><div><div class="item-title">${esc(p.contracts && p.contracts.buildings ? p.contracts.buildings.name : "")}</div>
+        <div class="small muted">قرارداد ${esc(fa(p.contracts ? p.contracts.contract_code : ""))} · ${jdate(p.payment_date)} · ${esc(METHOD[p.payment_method] || "")}${p.tracking_number ? ` · پیگیری <bdi dir="ltr">${esc(fa(p.tracking_number))}</bdi>` : ""}</div>${p.description ? `<div class="small">${txt(p.description)}</div>` : ""}</div>
+        <div style="text-align:left">${money(p.amount_rial)}<span class="badge warn">منتظر تأیید</span></div></div>
+        ${can.approvePayment() ? `<div class="actions"><button class="btn ok small" data-act="pay-approve" data-id="${p.id}">تأیید و ثبت در حساب</button><button class="btn secondary small" data-act="pay-reject" data-id="${p.id}">رد</button>${p.contracts ? `<a class="btn secondary small" href="#/contract/${p.contracts.id}">مشاهده قرارداد</a>` : ""}</div>` : `<div class="small muted">منتظر تأیید مدیرعامل</div>`}</div>`;
+    const payBlock = pendPay.length ? `<div class="section-title"><h2>دریافت‌های ثبت‌شده منتظر تأیید</h2><span class="small muted">${fa(pendPay.length)} مورد</span></div>` + pendPay.map(payCard).join("") : "";
     const card = (k, open) => `<div class="card"><div class="item-head"><div><div class="item-title">${esc(k.invoices && k.invoices.buildings ? k.invoices.buildings.name : "")}</div>
         <div class="small muted">سند <bdi dir="ltr">${esc(fa(k.invoices ? k.invoices.document_number || "" : ""))}</bdi> · واریز ${jdate(k.paid_date)} · پیگیری <bdi dir="ltr">${esc(fa(k.tracking_number))}</bdi></div>
         <div class="small muted">${esc(k.payer_name || "")}${k.payer_mobile ? ` · <bdi dir="ltr">${esc(fa(k.payer_mobile))}</bdi>` : ""}${k.note ? " · " + esc(k.note) : ""} · ثبت ${jtime(k.created_at)}</div>
         ${k.receipt_text ? `<div class="small receipt-text">${esc(k.receipt_text)}</div>` : ""}</div>
         <div style="text-align:left">${money(k.amount_rial)}${open ? "" : k.status === "approved" ? `<span class="badge ok">ثبت شد</span>` : `<span class="badge danger">رد شد</span>`}</div></div>
-        ${open ? `<div class="actions"><button class="btn ok small" data-act="claim-approve" data-id="${k.id}">تأیید و ثبت دریافت</button><button class="btn secondary small" data-act="claim-reject" data-id="${k.id}">رد</button>
+        ${open && !can.approvePayment() ? `<div class="small muted">منتظر تأیید مدیرعامل</div>` : open ? `<div class="actions"><button class="btn ok small" data-act="claim-approve" data-id="${k.id}">تأیید و ثبت دریافت</button><button class="btn secondary small" data-act="claim-reject" data-id="${k.id}">رد</button>
           ${k.receipt_path ? `<button class="btn secondary small" data-act="open-receipt" data-path="${esc(k.receipt_path)}">مشاهده رسید</button>` : ""}
           <a class="btn secondary small" href="#/doc/${k.invoices ? k.invoices.id : ""}">مشاهده سند</a></div>` : k.decision_note ? `<div class="small muted">${esc(k.decision_note)}</div>` : ""}</div>`;
-    return shell("اعلام پرداخت مشتریان", "more", `<a href="#/more" data-act="back" class="small">→ بازگشت</a>
-      <div class="hint">مشترک بعد از واریز، از لینک صورتحساب مبلغ و شماره پیگیری را اعلام می‌کند. پیش از تأیید، واریز را در حساب بانکی بررسی کنید؛ با تأیید، دریافت در دفتر مالی ثبت می‌شود.</div>
-      ${pend.length ? pend.map((k) => card(k, true)).join("") : `<div class="card empty">اعلام پرداختی منتظر بررسی نیست</div>`}
+    return shell("دریافت‌ها و اعلام پرداخت", "more", `<a href="#/more" data-act="back" class="small">→ بازگشت</a>
+      <div class="hint">دریافت‌های ثبت‌شده توسط کارمند و اعلام پرداخت‌های مشتریان فقط با تأیید مدیرعامل در صورتحساب می‌نشینند. پیش از تأیید، واریز را در حساب بانکی بررسی کنید.</div>
+      ${payBlock}${pend.length ? pend.map((k) => card(k, true)).join("") : `<div class="card empty">اعلام پرداختی منتظر بررسی نیست</div>`}
       ${done.length ? `<div class="section-title"><h2>بررسی‌شده‌های اخیر</h2></div>${done.map((k) => card(k, false)).join("")}` : ""}`);
   }
   function sheetClaimApprove(id) {
@@ -4169,15 +4182,14 @@
     const ins = d.type === "insurance_invoice";
     // D-93: an invoice asks only for its own amount; the rest of the account is shown beside it, never added to it
     const invPaid = (d.payments || []).reduce((a, p) => a + Number(p.amount), 0), invRem = d.status === "cancelled" ? 0 : Math.max(Number(d.remaining ?? (Number(d.total) - invPaid)), 0);
-    const other = bal - invRem, payNow = st ? bal : invRem;
+    const other = bal - invRem, payNow = bal;
     const head = `<div class="pp-title"><h1>${d.type === "opening_balance" ? "صورت‌حساب مانده‌ی حساب" : st ? "صورتحساب سرویس و نگهداری" : ins ? "فاکتور بیمه‌ی آسانسور" : "فاکتور تعمیرات"}${d.proforma_number ? `<small>بر اساس پیش‌فاکتور ${esc(fa(d.proforma_number))}</small>` : ""}</h1><span class="pp-chip">کد اشتراک ${esc(fa((d.contract && d.contract.subscription) || ""))}</span></div><div class="pp-rule"></div>
       ${ppInfo([[["مشترک", esc((d.building && d.building.name) || (d.customer && d.customer.name) || "")], ["شماره قرارداد", esc(fa((d.contract && d.contract.code) || ""))]], ...(d.building && d.building.address ? [[["نشانی", esc(fa(d.building.address))]]] : [])])}`;
     const sums = [["جمع", num(itemsSum)], ...(Number(d.discount) ? [["تخفیف", "−" + num(d.discount)]] : []), ...(tax ? [["مالیات بر ارزش افزوده", num(tax)]] : d.vat_exempt ? [["مالیات بر ارزش افزوده", "معاف"]] : []),
       ["مبلغ این " + (st ? "صورتحساب" : "فاکتور"), num(d.total), "s"],
-      ...(st ? [...(Number(d.previous_balance) ? [["مانده‌ی حساب پیش از این سند" + (Number(d.previous_balance) < 0 ? " (بستانکار)" : ""), num(Math.abs(d.previous_balance))]] : []),
-        [bal < 0 ? "مانده‌ی بستانکاری شما" : "مبلغ قابل پرداخت (مانده‌ی فعلی حساب)", num(Math.abs(bal)), "pay"]]
-        : [...(invPaid ? [["پرداخت‌شده بابت این فاکتور", "−" + num(invPaid)]] : []), ["مبلغ قابل پرداخت این فاکتور", num(invRem), "pay"]])];
-    const otherNote = !st && other ? `<div class="pp-words">${other > 0 ? `مانده‌ی دیگر حساب شما (جدا از این فاکتور و قابل پرداخت جداگانه): <b>${num(other)} ریال</b>` : `بستانکاری دیگر حساب شما: <b>${num(-other)} ریال</b>`} · مانده‌ی کل حساب: ${num(Math.abs(bal))} ریال${bal < 0 ? " بستانکار" : ""}</div>` : "";
+      ...[...(Number(d.previous_balance) ? [["مانده‌ی حساب پیش از این سند" + (Number(d.previous_balance) < 0 ? " (بستانکار)" : ""), num(Math.abs(d.previous_balance))]] : []),
+        [bal < 0 ? "مانده‌ی بستانکاری شما" : "مبلغ قابل پرداخت (مانده‌ی فعلی حساب)", num(Math.abs(bal)), "pay"]]];
+    const otherNote = "";
     const code = d.public_token ? "" : "";
     paginate(host, { no: d.number, date: jdate(d.issue_date), form: st ? "PY-FO-PC-G04" : ins ? "PY-FO-PC-G09" : "PY-FO-PC-G06", rev: 0, issued: "۱۴۰۵/۰۸/۰۹" }, c, head, [
       (st ? tbl([["ردیف", "9mm"], ["شرح"], ["مبلغ (ریال)", "34mm"]], rows) : tbl([["ردیف", "9mm"], ["شرح کالا / خدمات"], ["تعداد", "14mm"], ["واحد", "14mm"], ["فی (ریال)", "26mm"], ["مبلغ (ریال)", "28mm"]], rows)) + sumTbl(sums),
@@ -4423,8 +4435,27 @@
     }
     if (act === "pay") sheetPayment(id).catch((er) => toast(er.message));
     if (act === "cancel-invoice") {
-      if (confirm(`سند ${el.dataset.no} ابطال شود؟ مبلغ آن با یک ردیف برگشتی از حساب کسر می‌شود و قابل بازگشت نیست.`)) {
-        api(`invoices?id=eq.${id}`, { method: "PATCH", body: { status: "cancelled" } }).then(() => { toast("سند ابطال شد"); route(); }).catch((er) => toast(er.message));
+      const why = prompt(`دلیل ابطال سند ${el.dataset.no} را بنویسید. مبلغ آن با یک ردیف برگشتی از حساب کسر می‌شود و قابل بازگشت نیست:`);
+      if (why !== null) {
+        if (!why.trim()) toast("دلیل ابطال لازم است");
+        else rpc("void_invoice", { p_id: id, p_reason: why.trim() }).then(() => { toast("سند ابطال شد"); route(); }).catch((er) => toast(er.message));
+      }
+    }
+    if (act === "pay-approve") {
+      if (confirm("این دریافت تأیید و در صورتحساب قرارداد ثبت شود؟")) rpc("approve_payment", { p_id: id }).then(() => { toast("تأیید شد و در حساب ثبت شد"); route(); }).catch((er) => toast(er.message));
+    }
+    if (act === "pay-reject") {
+      const why = prompt("دلیل رد این دریافت:");
+      if (why !== null) {
+        if (!why.trim()) toast("دلیل رد لازم است");
+        else rpc("reject_payment", { p_id: id, p_note: why.trim() }).then(() => { toast("دریافت رد شد"); route(); }).catch((er) => toast(er.message));
+      }
+    }
+    if (act === "pay-void") {
+      const why = prompt("دلیل ابطال این دریافت (با یک ردیف برگشتی از حساب کسر می‌شود):");
+      if (why !== null) {
+        if (!why.trim()) toast("دلیل ابطال لازم است");
+        else rpc("void_payment", { p_id: id, p_reason: why.trim() }).then(() => { toast("دریافت ابطال شد"); route(); }).catch((er) => toast(er.message));
       }
     }
     if (act === "edit-user") sheetEditUser(el.dataset.id).catch((er) => toast(er.message));
